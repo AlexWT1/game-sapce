@@ -234,6 +234,8 @@ export interface SteamSyncResult {
   installed: number;
   added: number;
   updated: number;
+  achievementsAdded: number;
+  achievementsUpdated: number;
 }
 
 export interface BulkDeleteResult {

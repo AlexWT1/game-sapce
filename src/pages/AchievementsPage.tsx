@@ -10,7 +10,7 @@ import { useAchievementsStore } from "@/stores/achievementsStore";
 import { cx, formatDateTime, percent } from "@/utils/format";
 import type { Achievement, Rarity } from "@/types";
 
-type ScopeFilter = "all" | "app" | "game";
+type ScopeFilter = "all" | "app" | "game" | "steam";
 
 export function AchievementsPage() {
   const t = useT();
@@ -48,6 +48,7 @@ export function AchievementsPage() {
               ["all", t("achievements.all")],
               ["app", t("achievements.app")],
               ["game", t("achievements.games")],
+              ["steam", t("achievements.steam")],
             ] as Array<[ScopeFilter, string]>
           ).map(([key, label]) => (
             <button key={key} onClick={() => setScope(key)}>
@@ -78,8 +79,20 @@ export function AchievementsPage() {
                 key={a.id}
                 className="glass rounded-2xl p-4 border-amber-400/20 flex items-start gap-3"
               >
-                <div className="h-11 w-11 rounded-xl bg-amber-500/15 border border-amber-400/25 grid place-items-center shrink-0">
-                  <Trophy className="h-5 w-5 text-amber-300" />
+                <div className="h-11 w-11 rounded-xl bg-amber-500/15 border border-amber-400/25 grid place-items-center shrink-0 overflow-hidden">
+                  {a.iconPath ? (
+                    <img
+                      src={a.iconPath}
+                      alt=""
+                      loading="lazy"
+                      className="h-full w-full object-cover"
+                      onError={(e) => {
+                        e.currentTarget.style.display = "none";
+                      }}
+                    />
+                  ) : (
+                    <Trophy className="h-5 w-5 text-amber-300" />
+                  )}
                 </div>
                 <div className="min-w-0">
                   <p className="text-[13.5px] font-semibold text-ink truncate">{a.title}</p>
@@ -123,13 +136,27 @@ export function AchievementsPage() {
               >
                 <div
                   className={cx(
-                    "h-12 w-12 rounded-xl grid place-items-center shrink-0 border",
+                    "h-12 w-12 rounded-xl grid place-items-center shrink-0 border overflow-hidden",
                     a.unlocked
                       ? rarityStyles(a.rarity).box
                       : "bg-white/5 border-white/10 text-dim",
                   )}
                 >
-                  {a.unlocked ? (
+                  {a.iconPath ? (
+                    <img
+                      src={a.iconPath}
+                      alt=""
+                      loading="lazy"
+                      className={cx(
+                        "h-full w-full object-cover",
+                        !a.unlocked && "grayscale opacity-50",
+                      )}
+                      onError={(e) => {
+                        // Fall back to the trophy glyph when the CDN icon is gone.
+                        e.currentTarget.style.display = "none";
+                      }}
+                    />
+                  ) : a.unlocked ? (
                     <Trophy className={cx("h-5 w-5", rarityStyles(a.rarity).icon)} />
                   ) : (
                     <Lock className="h-5 w-5" />

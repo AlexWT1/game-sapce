@@ -53,10 +53,14 @@ export function ShopPage() {
     pushToast({ kind: "info", title: t("shop.steam.syncing") });
     try {
       const result = await api.syncSteamLibrary();
+      const achPart =
+        result.achievementsAdded || result.achievementsUpdated
+          ? ` · ${t("shop.steam.achievements")}: +${result.achievementsAdded} (${result.achievementsUpdated} ${t("shop.steam.achUpdated")})`
+          : "";
       pushToast({
         kind: "success",
         title: t("shop.steam.syncDone"),
-        body: `${t("shop.steam.added")}: ${result.added} · ${t("shop.steam.updated")}: ${result.updated}`,
+        body: `${t("shop.steam.added")}: ${result.added} · ${t("shop.steam.updated")}: ${result.updated}${achPart}`,
       });
       await reload();
       void useGamesStore.getState().load(true);

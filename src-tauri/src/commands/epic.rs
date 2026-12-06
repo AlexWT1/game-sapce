@@ -325,6 +325,8 @@ async fn run_sync(app: AppHandle, state: &State<'_, AppState>) -> AppResult<Epic
         installed: installed_count,
         added,
         updated,
+        achievements_added: 0,
+        achievements_updated: 0,
     })
 }
 

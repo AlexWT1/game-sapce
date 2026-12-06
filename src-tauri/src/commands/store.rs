@@ -730,7 +730,7 @@ async fn run_sync(app: AppHandle, state: State<'_, AppState>) -> AppResult<Steam
         new_rows.push((game.appid, title, install_path, icon));
     }
 
-    let result = state.db.with(|conn| {
+    let mut result = state.db.with(|conn| {
         let (added, updated) = apply_sync(conn, &updates, &new_rows, &meta, &now)?;
 
         conn.execute(
@@ -743,19 +743,192 @@ async fn run_sync(app: AppHandle, state: State<'_, AppState>) -> AppResult<Steam
             installed: installed_count,
             added,
             updated,
+            achievements_added: 0,
+            achievements_updated: 0,
         })
     })?;
 
+    // Steam's own achievements: unlock states for installed linked games.
+    let (ach_added, ach_updated) =
+        sync_steam_achievements(&state, &client, &linked.account.account_id, lang).await;
+    result.achievements_added = ach_added;
+    result.achievements_updated = ach_updated;
+
     log::info!(
-        "Steam sync finished: {} owned, {} installed, {} added, {} updated",
+        "Steam sync finished: {} owned, {} installed, {} added, {} updated, {} achievements added, {} achievements updated",
         result.owned,
         result.installed,
         result.added,
-        result.updated
+        result.updated,
+        result.achievements_added,
+        result.achievements_updated
     );
     achievements::evaluate(&app);
     let _ = app.emit("statistics-updated", serde_json::json!({}));
     Ok(result)
+}
+
+/// One game's Steam achievements fetched over HTTP, ready to be persisted.
+struct SteamAchBundle {
+    game_id: i64,
+    inputs: Vec<achievements::SteamAchievementInput>,
+}
+
+/// Fetches the schema and the profile's unlock states for one game.
+/// The schema (and the rarity statistics that go with it) is only requested
+/// when a known apiname is still missing from the library — cached rows are
+/// refreshed from the (cheaper) player-achievements call alone.
+async fn fetch_steam_achievements(
+    client: api::SteamApiClient,
+    steam_id: String,
+    game_id: i64,
+    appid: u32,
+    known_keys: Vec<String>,
+    lang: &'static str,
+) -> Result<SteamAchBundle, api::SteamError> {
+    let states = client.get_player_achievements(&steam_id, appid).await?;
+
+    let need_schema = states
+        .iter()
+        .any(|state| !known_keys.iter().any(|key| key == &state.apiname));
+    let (defs, percentages) = if need_schema {
+        let defs = match client.get_schema_for_game(appid, lang).await {
+            Ok(defs) => defs,
+            Err(err) => {
+                log::warn!("Steam achievements: schema for app {appid} failed: {err}");
+                Vec::new()
+            }
+        };
+        let percentages = client
+            .get_global_achievement_percentages(appid)
+            .await
+            .unwrap_or_else(|err| {
+                log::warn!("Steam achievements: percentages for app {appid} failed: {err}");
+                HashMap::new()
+            });
+        (defs, percentages)
+    } else {
+        (Vec::new(), HashMap::new())
+    };
+
+    let inputs = states
+        .iter()
+        .map(|state| {
+            let def = defs.iter().find(|def| def.apiname == state.apiname);
+            let icon = def
+                .and_then(|def| def.icon.as_deref().or(def.icon_gray.as_deref()))
+                .map(|hash| api::achievement_icon_url(appid, hash));
+            let rarity = percentages
+                .get(&state.apiname)
+                .map(|percent| api::rarity_from_percentage(*percent).to_string());
+            let unlocked_at = if state.achieved && state.unlocktime > 0 {
+                chrono::DateTime::from_timestamp(state.unlocktime as i64, 0)
+                    .map(|dt| dt.to_rfc3339())
+            } else {
+                None
+            };
+            achievements::SteamAchievementInput {
+                apiname: state.apiname.clone(),
+                title: def.map(|def| def.title.clone()).unwrap_or_default(),
+                description: def.map(|def| def.description.clone()).unwrap_or_default(),
+                icon_url: icon,
+                rarity,
+                unlocked: state.achieved,
+                unlocked_at,
+            }
+        })
+        .collect();
+
+    Ok(SteamAchBundle { game_id, inputs })
+}
+
+/// Imports Steam achievements for every installed linked game in parallel.
+/// Per-game failures are logged and skipped: the library sync must not fail
+/// because one game has no achievements or the profile is closed.
+async fn sync_steam_achievements(
+    state: &State<'_, AppState>,
+    client: &api::SteamApiClient,
+    steam_id: &str,
+    lang: &'static str,
+) -> (i64, i64) {
+    // Installed games linked to Steam, with the achievement keys already stored.
+    let targets: Vec<(i64, u32, Vec<String>)> = match state.db.with(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT s.game_id, s.appid FROM steam_games s
+             JOIN games g ON g.id = s.game_id
+             WHERE g.is_installed = 1",
+        )?;
+        let rows: Vec<(i64, u32)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut out = Vec::new();
+        for (game_id, appid) in rows {
+            let mut keys = Vec::new();
+            let mut key_stmt = conn.prepare(
+                "SELECT key FROM achievements WHERE game_id = ?1 AND scope = 'steam'",
+            )?;
+            let mapped = key_stmt.query_map([game_id], |r| r.get::<_, String>(0))?;
+            for key in mapped {
+                keys.push(key?);
+            }
+            out.push((game_id, appid, keys));
+        }
+        Ok(out)
+    }) {
+        Ok(targets) => targets,
+        Err(err) => {
+            log::warn!("Steam achievements: cannot list linked games: {err}");
+            return (0, 0);
+        }
+    };
+
+    let handles: Vec<_> = targets
+        .into_iter()
+        .map(|(game_id, appid, keys)| {
+            let handle = tauri::async_runtime::spawn(fetch_steam_achievements(
+                client.clone(),
+                steam_id.to_string(),
+                game_id,
+                appid,
+                keys,
+                lang,
+            ));
+            (appid, handle)
+        })
+        .collect();
+
+    let mut added = 0i64;
+    let mut updated = 0i64;
+    for (appid, handle) in handles {
+        let bundle = match handle.await {
+            Ok(Ok(bundle)) => bundle,
+            Ok(Err(err)) => {
+                log::warn!("Steam achievements for app {appid}: {err}");
+                continue;
+            }
+            Err(err) => {
+                log::error!("Steam achievements task for app {appid}: {err}");
+                continue;
+            }
+        };
+        if bundle.inputs.is_empty() {
+            continue;
+        }
+        match state.db.with(|conn| {
+            achievements::apply_steam_achievements(conn, bundle.game_id, &bundle.inputs)
+                .map_err(crate::error::AppError::Database)
+        }) {
+            Ok(counts) => {
+                added += counts.added;
+                updated += counts.updated;
+            }
+            Err(err) => {
+                log::error!("Steam achievements for app {appid}: write failed: {err}");
+            }
+        }
+    }
+    (added, updated)
 }
 
 /// Writes synced games: fills missing store fields, repairs placeholder covers

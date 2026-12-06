@@ -199,6 +199,9 @@ pub struct SteamSyncResult {
     pub installed: i64,
     pub added: i64,
     pub updated: i64,
+    /// Steam achievements imported or refreshed during this sync.
+    pub achievements_added: i64,
+    pub achievements_updated: i64,
 }
 
 pub type EpicSyncResult = SteamSyncResult;

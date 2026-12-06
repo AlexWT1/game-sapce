@@ -466,6 +466,209 @@ impl SteamApiClient {
             })
             .collect())
     }
+
+    /// Fetches the achievement definitions of one app (names, descriptions, icons).
+    /// `lang` is a Steam language code (`russian`, `english`).
+    /// Returns an empty vector when the game has no achievements at all.
+    pub async fn get_schema_for_game(
+        &self,
+        appid: u32,
+        lang: &str,
+    ) -> Result<Vec<SteamAchievementDef>, SteamError> {
+        #[derive(Deserialize)]
+        struct Envelope {
+            game: Option<SchemaBody>,
+        }
+        #[derive(Deserialize)]
+        struct SchemaBody {
+            #[serde(rename = "availableGameStats")]
+            available_stats: Option<SchemaStats>,
+        }
+        #[derive(Deserialize)]
+        struct SchemaStats {
+            achievements: Option<Vec<SchemaRaw>>,
+        }
+        #[derive(Deserialize)]
+        struct SchemaRaw {
+            name: String,
+            #[serde(rename = "displayName")]
+            display_name: Option<String>,
+            description: Option<String>,
+            icon: Option<String>,
+            #[serde(rename = "icongray")]
+            icon_gray: Option<String>,
+        }
+
+        let body: Envelope = match self
+            .get_json(
+                "/ISteamUserStats/GetSchemaForGame/v2/",
+                &[("appid", &appid.to_string()), ("l", lang)],
+            )
+            .await
+        {
+            Ok(body) => body,
+            // Games without achievements answer 400 — that is "none", not a failure.
+            Err(SteamError::Unexpected(msg)) if msg == "HTTP 400" => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        Ok(body
+            .game
+            .and_then(|g| g.available_stats)
+            .and_then(|s| s.achievements)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|raw| SteamAchievementDef {
+                apiname: raw.name,
+                title: raw.display_name.unwrap_or_default(),
+                description: raw.description.unwrap_or_default(),
+                icon: raw.icon.filter(|h| !h.is_empty()),
+                icon_gray: raw.icon_gray.filter(|h| !h.is_empty()),
+            })
+            .collect())
+    }
+
+    /// Fetches the unlock state of every achievement of one app for a profile.
+    /// Returns an empty vector when the game has no achievements (Steam answers
+    /// with a `playerstats.achievements` payload missing instead of an error).
+    pub async fn get_player_achievements(
+        &self,
+        steam_id: &str,
+        appid: u32,
+    ) -> Result<Vec<SteamPlayerAchievement>, SteamError> {
+        #[derive(Deserialize)]
+        struct Envelope {
+            playerstats: PlayerStatsBody,
+        }
+        #[derive(Deserialize)]
+        struct PlayerStatsBody {
+            achievements: Option<Vec<PlayerRaw>>,
+        }
+        #[derive(Deserialize)]
+        struct PlayerRaw {
+            #[serde(rename = "apiname")]
+            apiname: String,
+            achieved: Option<u8>,
+            unlocktime: Option<u64>,
+        }
+
+        let body: Envelope = match self
+            .get_json(
+                "/ISteamUserStats/GetPlayerAchievements/v1/",
+                &[("steamid", steam_id), ("appid", &appid.to_string())],
+            )
+            .await
+        {
+            Ok(body) => body,
+            // Steam answers 400 when the game simply has no achievements.
+            Err(SteamError::Unexpected(msg)) if msg == "HTTP 400" => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        Ok(body
+            .playerstats
+            .achievements
+            .unwrap_or_default()
+            .into_iter()
+            .map(|raw| SteamPlayerAchievement {
+                apiname: raw.apiname,
+                achieved: raw.achieved.unwrap_or(0) != 0,
+                unlocktime: raw.unlocktime.unwrap_or(0),
+            })
+            .collect())
+    }
+
+    /// World-wide unlock percentage of one app's achievements, used to derive
+    /// a rarity label. Steam sends the value as a string on a 0..=100 scale.
+    /// Missing statistics degrade to an empty map.
+    pub async fn get_global_achievement_percentages(
+        &self,
+        appid: u32,
+    ) -> Result<HashMap<String, f64>, SteamError> {
+        #[derive(Deserialize)]
+        struct Envelope {
+            achievementpercentages: PercentagesBody,
+        }
+        #[derive(Deserialize)]
+        struct PercentagesBody {
+            achievements: Option<Vec<PercentageRaw>>,
+        }
+        #[derive(Deserialize)]
+        struct PercentageRaw {
+            name: String,
+            percent: serde_json::Value,
+        }
+
+        let body: Envelope = self
+            .get_json(
+                "/ISteamUserStats/GetGlobalAchievementPercentagesForApp/v2/",
+                &[("gameid", &appid.to_string())],
+            )
+            .await?;
+        Ok(body
+            .achievementpercentages
+            .achievements
+            .unwrap_or_default()
+            .into_iter()
+            // Steam serializes `percent` as a string ("64.7"); accept numbers too.
+            .filter_map(|raw| {
+                let percent = match &raw.percent {
+                    serde_json::Value::String(s) => s.parse::<f64>().ok(),
+                    serde_json::Value::Number(n) => n.as_f64(),
+                    _ => None,
+                }?;
+                Some((raw.name, percent))
+            })
+            .collect())
+    }
+}
+
+/// One achievement definition from the game's schema.
+#[derive(Debug, Clone)]
+pub struct SteamAchievementDef {
+    /// Technical name used as the stable key (e.g. `ACH_WIN_1_GAME`).
+    pub apiname: String,
+    pub title: String,
+    pub description: String,
+    /// Hash of the unlocked (coloured) icon.
+    pub icon: Option<String>,
+    /// Hash of the locked (grey) icon.
+    pub icon_gray: Option<String>,
+}
+
+/// One achievement unlock state of the linked profile.
+#[derive(Debug, Clone)]
+pub struct SteamPlayerAchievement {
+    pub apiname: String,
+    pub achieved: bool,
+    /// Unix seconds; 0 when never unlocked.
+    pub unlocktime: u64,
+}
+
+/// Builds the url of an achievement icon.
+///
+/// Steam's schema sends `icon`/`icongray` as absolute urls
+/// (`https://steamcdn-a.akamaihd.net/...`), while older/other entries may be a
+/// bare hash — only then is the CDN pattern applied (`.jpg`, the extension Steam
+/// serves achievement art with). Wrapping an already complete url in the
+/// pattern is what produced 404s and empty icons.
+pub fn achievement_icon_url(appid: u32, value: &str) -> String {
+    if value.starts_with("http://") || value.starts_with("https://") {
+        return value.to_string();
+    }
+    format!("{ICON_BASE}/{appid}/{value}.jpg")
+}
+
+/// Maps a world-wide unlock percentage (Steam's 0..=100 scale) to the
+/// launcher's rarity labels: more than half of players → Common.
+pub fn rarity_from_percentage(percent: f64) -> &'static str {
+    if percent > 50.0 {
+        "Common"
+    } else if percent > 20.0 {
+        "Rare"
+    } else if percent > 5.0 {
+        "Epic"
+    } else {
+        "Legendary"
+    }
 }
 
 fn map_network_error(err: reqwest::Error) -> SteamError {
@@ -610,5 +813,30 @@ mod tests {
             "Неверный API-ключ Steam"
         );
         assert!(SteamError::PrivateProfile.to_string().contains("закрыт"));
+    }
+
+    #[test]
+    fn maps_global_percentages_to_rarity() {
+        // Steam sends a 0..=100 scale ("64.7" means 64.7% of players).
+        assert_eq!(rarity_from_percentage(64.7), "Common");
+        assert_eq!(rarity_from_percentage(50.0), "Rare");
+        assert_eq!(rarity_from_percentage(21.0), "Rare");
+        assert_eq!(rarity_from_percentage(20.0), "Epic");
+        assert_eq!(rarity_from_percentage(5.1), "Epic");
+        assert_eq!(rarity_from_percentage(5.0), "Legendary");
+        assert_eq!(rarity_from_percentage(0.4), "Legendary");
+    }
+
+    #[test]
+    fn builds_achievement_icon_urls() {
+        // Bare hash → CDN pattern with the extension Steam serves art with.
+        assert_eq!(
+            achievement_icon_url(730, "abc123"),
+            "https://media.steampowered.com/steamcommunity/public/images/apps/730/abc123.jpg"
+        );
+        // Absolute urls from the schema must pass through untouched —
+        // wrapping them in the pattern produced 404s and empty icons.
+        let abs = "https://steamcdn-a.akamaihd.net/steamcommunity/public/images/apps/730/f75dd04fa12445a8ec43be65fa16ff1b8d2bf82e.jpg";
+        assert_eq!(achievement_icon_url(730, abs), abs);
     }
 }

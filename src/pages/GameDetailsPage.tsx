@@ -270,14 +270,33 @@ export function GameDetailsPage() {
                     a.unlocked ? "text-ink" : "text-dim",
                   )}
                 >
-                  <span
-                    className={cx(
-                      "mt-0.5 h-4 w-4 rounded grid place-items-center shrink-0 text-[10px]",
-                      a.unlocked ? "bg-amber-400/20 text-amber-300" : "bg-white/8",
-                    )}
-                  >
-                    {a.unlocked ? "✓" : "•"}
-                  </span>
+                  {a.iconPath ? (
+                    <span
+                      className={cx(
+                        "mt-0.5 h-4 w-4 rounded overflow-hidden grid place-items-center shrink-0 bg-white/8",
+                        !a.unlocked && "grayscale opacity-50",
+                      )}
+                    >
+                      <img
+                        src={a.iconPath}
+                        alt=""
+                        loading="lazy"
+                        className="h-full w-full object-cover"
+                        onError={(e) => {
+                          e.currentTarget.style.display = "none";
+                        }}
+                      />
+                    </span>
+                  ) : (
+                    <span
+                      className={cx(
+                        "mt-0.5 h-4 w-4 rounded grid place-items-center shrink-0 text-[10px]",
+                        a.unlocked ? "bg-amber-400/20 text-amber-300" : "bg-white/8",
+                      )}
+                    >
+                      {a.unlocked ? "✓" : "•"}
+                    </span>
+                  )}
                   <span className="min-w-0">
                     <span className="block truncate">{a.title}</span>
                     <span className="block text-[11px] text-dim truncate">{a.description}</span>

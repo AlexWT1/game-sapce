@@ -154,7 +154,7 @@ pub fn ensure_app_achievements(conn: &Connection) -> Result<(), rusqlite::Error>
         let desc = if locale_en { rule.description_en } else { rule.description };
         let exists = conn
             .query_row(
-                "SELECT 1 FROM achievements WHERE key = ?1",
+                "SELECT 1 FROM achievements WHERE key = ?1 AND scope = 'app'",
                 [rule.key],
                 |r| r.get::<_, i64>(0),
             )
@@ -191,7 +191,7 @@ pub fn evaluate(app: &AppHandle) -> Vec<Achievement> {
             let (current, target) = (rule.progress)(conn)?;
             let row_id: Option<i64> = conn
                 .query_row(
-                    "SELECT id FROM achievements WHERE key = ?1",
+                    "SELECT id FROM achievements WHERE key = ?1 AND scope = 'app'",
                     [rule.key],
                     |r| r.get(0),
                 )
@@ -219,7 +219,8 @@ pub fn evaluate(app: &AppHandle) -> Vec<Achievement> {
         conn.execute(
             "UPDATE achievements SET progress_current = (
                  SELECT launch_count FROM games WHERE games.id = achievements.game_id
-               ) WHERE game_id IS NOT NULL AND progress_target <= 1",
+               ) WHERE game_id IS NOT NULL AND progress_target <= 1
+                 AND scope != 'steam'",
             [],
         )?;
         // Hour-based achievements track played hours for progress display.
@@ -252,10 +253,13 @@ pub fn evaluate(app: &AppHandle) -> Vec<Achievement> {
 /// target is reached (launch count and played hours). Returns unlocked ids.
 pub fn refresh_and_unlock(conn: &Connection) -> Result<Vec<i64>, rusqlite::Error> {
     // Launch-based progress (targets of 1: "Первый запуск").
+    // Steam rows are excluded: their progress comes from the Steam Web API,
+    // never from local launch counts.
     conn.execute(
         "UPDATE achievements SET progress_current = (
              SELECT launch_count FROM games WHERE games.id = achievements.game_id
-           ) WHERE game_id IS NOT NULL AND progress_target <= 1",
+           ) WHERE game_id IS NOT NULL AND progress_target <= 1
+             AND scope != 'steam'",
         [],
     )?;
     // Hour-based achievements track played hours for progress display.
@@ -263,13 +267,14 @@ pub fn refresh_and_unlock(conn: &Connection) -> Result<Vec<i64>, rusqlite::Error
         "UPDATE achievements SET progress_current = (
              SELECT total_playtime_seconds / 3600 FROM games
               WHERE games.id = achievements.game_id
-           ) WHERE game_id IS NOT NULL AND key LIKE 'playtime_%' AND unlocked = 0",
+           ) WHERE game_id IS NOT NULL AND key LIKE 'playtime_%' AND unlocked = 0
+             AND scope != 'steam'",
         [],
     )?;
     let now = chrono::Utc::now().to_rfc3339();
     let mut stmt = conn.prepare(
         "UPDATE achievements SET unlocked = 1, unlocked_at = COALESCE(unlocked_at, ?1)
-         WHERE game_id IS NOT NULL AND unlocked = 0
+         WHERE game_id IS NOT NULL AND unlocked = 0 AND scope != 'steam'
            AND progress_current >= progress_target
          RETURNING id",
     )?;
@@ -367,11 +372,13 @@ pub fn ensure_game_achievements(
     conn.execute(
         "INSERT INTO achievements (game_id, title, description, rarity, scope, key, progress_target)
          SELECT ?1, ?2, ?3, 'Common', 'game', 'first_launch_game', 1
-         WHERE NOT EXISTS (SELECT 1 FROM achievements WHERE game_id = ?1 AND key = 'first_launch_game')",
+         WHERE NOT EXISTS (SELECT 1 FROM achievements WHERE game_id = ?1 AND key = 'first_launch_game'
+                           AND scope = 'game')",
         rusqlite::params![game_id, first_launch_title, first_launch_desc],
     )?;
     conn.execute(
-        "UPDATE achievements SET title = ?2, description = ?3 WHERE game_id = ?1 AND key = 'first_launch_game'",
+        "UPDATE achievements SET title = ?2, description = ?3
+         WHERE game_id = ?1 AND key = 'first_launch_game' AND scope = 'game'",
         rusqlite::params![game_id, first_launch_title, first_launch_desc],
     )?;
     for ha in GAME_HOUR_ACHIEVEMENTS {
@@ -384,11 +391,13 @@ pub fn ensure_game_achievements(
         conn.execute(
             "INSERT INTO achievements (game_id, title, description, rarity, scope, key, progress_target)
              SELECT ?1, ?2, ?3, ?4, 'game', ?5, ?6
-             WHERE NOT EXISTS (SELECT 1 FROM achievements WHERE game_id = ?1 AND key = ?5)",
+             WHERE NOT EXISTS (SELECT 1 FROM achievements WHERE game_id = ?1 AND key = ?5
+                               AND scope = 'game')",
             rusqlite::params![game_id, ach_title, ach_desc, ha.rarity, ha.key, ha.hours],
         )?;
         conn.execute(
-            "UPDATE achievements SET title = ?2, description = ?3 WHERE game_id = ?1 AND key = ?4",
+            "UPDATE achievements SET title = ?2, description = ?3
+             WHERE game_id = ?1 AND key = ?4 AND scope = 'game'",
             rusqlite::params![game_id, ach_title, ach_desc, ha.key],
         )?;
     }
@@ -407,6 +416,168 @@ pub fn ensure_all_game_achievements(conn: &Connection) -> Result<(), rusqlite::E
         ensure_game_achievements(conn, id, &title)?;
     }
     Ok(())
+}
+
+/// Outcome of importing one game's Steam achievements.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SteamAchievementCounts {
+    pub added: i64,
+    pub updated: i64,
+}
+
+/// One Steam achievement of a game, ready to be written.
+///
+/// `title`, `description`, `icon_url` and `rarity` may be empty/`None` when
+/// the schema (or the global rarity statistics) could not be fetched — the
+/// importer then keeps whatever the row already stores instead of degrading it.
+pub struct SteamAchievementInput {
+    /// Technical name from Steam, used as the stable `key`.
+    pub apiname: String,
+    pub title: String,
+    pub description: String,
+    pub icon_url: Option<String>,
+    pub rarity: Option<String>,
+    pub unlocked: bool,
+    /// RFC3339 unlock time known to Steam; `None` when not unlocked yet.
+    pub unlocked_at: Option<String>,
+}
+
+/// Upserts a game's Steam achievements (`scope = 'steam'`, `key = apiname`).
+/// Only rows whose data actually changed are written, so repeated syncs stay
+/// cheap. Local achievements (scope `game`/`app`) are never touched: their
+/// keys may coincide with a Steam apiname, the scope column keeps them apart.
+pub fn apply_steam_achievements(
+    conn: &Connection,
+    game_id: i64,
+    inputs: &[SteamAchievementInput],
+) -> Result<SteamAchievementCounts, rusqlite::Error> {
+    let mut counts = SteamAchievementCounts::default();
+
+    for input in inputs {
+        let existing: Option<(i64, String, String, Option<String>, String, i64, Option<String>)> =
+            conn
+                .query_row(
+                    "SELECT id, title, description, icon_path, rarity, unlocked, unlocked_at
+                     FROM achievements
+                     WHERE game_id = ?1 AND scope = 'steam' AND key = ?2",
+                    rusqlite::params![game_id, input.apiname],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                        ))
+                    },
+                )
+                .optional()?;
+
+        let (
+            prev_id,
+            prev_title,
+            prev_description,
+            prev_icon,
+            prev_rarity,
+            prev_unlocked,
+            prev_at,
+        ) = match existing {
+            Some((id, title, description, icon, rarity, unlocked, at)) => {
+                (Some(id), title, description, icon, rarity, unlocked, at)
+            }
+            None => (
+                None,
+                String::new(),
+                String::new(),
+                None,
+                "Common".to_string(),
+                0,
+                None,
+            ),
+        };
+
+        // Never downgrade what we already know when Steam sends no metadata.
+        let title = if input.title.is_empty() {
+            if prev_title.is_empty() {
+                input.apiname.clone()
+            } else {
+                prev_title.clone()
+            }
+        } else {
+            input.title.clone()
+        };
+        let description = if input.description.is_empty() {
+            prev_description.clone()
+        } else {
+            input.description.clone()
+        };
+        let icon = input.icon_url.clone().or_else(|| prev_icon.clone());
+        let rarity = input
+            .rarity
+            .clone()
+            .or_else(|| prev_id.map(|_| prev_rarity.clone()))
+            .unwrap_or_else(|| "Common".to_string());
+        let unlocked = input.unlocked;
+        let unlocked_at = if unlocked {
+            // Prefer Steam's timestamp; keep the stored one when Steam has none.
+            input.unlocked_at.clone().or_else(|| prev_at.clone())
+        } else {
+            None
+        };
+
+        match prev_id {
+            None => {
+                conn.execute(
+                    "INSERT INTO achievements
+                     (game_id, title, description, icon_path, rarity, unlocked, unlocked_at,
+                      progress_current, progress_target, scope, key)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 'steam', ?9)",
+                    rusqlite::params![
+                        game_id,
+                        title,
+                        description,
+                        icon,
+                        rarity,
+                        unlocked as i64,
+                        unlocked_at,
+                        unlocked as i64,
+                        input.apiname,
+                    ],
+                )?;
+                counts.added += 1;
+            }
+            Some(id) => {
+                let changed = prev_title != title
+                    || prev_description != description
+                    || prev_icon != icon
+                    || prev_rarity != rarity
+                    || (prev_unlocked != 0) != unlocked
+                    || prev_at != unlocked_at;
+                if changed {
+                    conn.execute(
+                        "UPDATE achievements
+                         SET title = ?1, description = ?2, icon_path = ?3, rarity = ?4,
+                             unlocked = ?5, unlocked_at = ?6, progress_current = ?7
+                         WHERE id = ?8",
+                        rusqlite::params![
+                            title,
+                            description,
+                            icon,
+                            rarity,
+                            unlocked as i64,
+                            unlocked_at,
+                            unlocked as i64,
+                            id,
+                        ],
+                    )?;
+                    counts.updated += 1;
+                }
+            }
+        }
+    }
+    Ok(counts)
 }
 
 /// Unlocks an achievement manually (used by tests / future integrations).
@@ -602,5 +773,142 @@ mod tests {
             .query_row("SELECT description FROM achievements WHERE game_id = ?1 AND key = 'first_launch_game'", [id], |r| r.get(0))
             .expect("desc en");
         assert_eq!(game_desc_en, "Launch \"Doom\"");
+    }
+
+    fn steam_input(apiname: &str, title: &str, unlocked: bool) -> SteamAchievementInput {
+        SteamAchievementInput {
+            apiname: apiname.into(),
+            title: title.into(),
+            description: "Описание из Steam".into(),
+            icon_url: Some("https://media.steampowered.com/steamcommunity/public/images/apps/730/abc.png".into()),
+            rarity: Some("Rare".into()),
+            unlocked,
+            unlocked_at: unlocked.then(|| "2026-01-05T10:00:00+00:00".to_string()),
+        }
+    }
+
+    #[test]
+    fn steam_achievements_are_imported_and_idempotent() {
+        let conn = memory_db();
+        let id = insert_game(&conn, "CS2");
+        ensure_game_achievements(&conn, id, "CS2").expect("ensure");
+
+        let inputs = [steam_input("ACH_WIN", "Победитель", true), steam_input("ACH_LOSE", "Утешение", false)];
+        let first = apply_steam_achievements(&conn, id, &inputs).expect("first import");
+        assert_eq!((first.added, first.updated), (2, 0));
+
+        // Re-importing unchanged data writes nothing.
+        let second = apply_steam_achievements(&conn, id, &inputs).expect("second import");
+        assert_eq!((second.added, second.updated), (0, 0), "no-op sync must not churn rows");
+
+        let (title, unlocked, scope): (String, i64, String) = conn
+            .query_row(
+                "SELECT title, unlocked, scope FROM achievements WHERE game_id = ?1 AND key = 'ACH_WIN'",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("row");
+        assert_eq!(title, "Победитель");
+        assert_eq!(unlocked, 1);
+        assert_eq!(scope, "steam");
+    }
+
+    #[test]
+    fn steam_unlock_state_follows_steam_on_reimport() {
+        let conn = memory_db();
+        let id = insert_game(&conn, "CS2");
+
+        apply_steam_achievements(&conn, id, &[steam_input("ACH_WIN", "Победитель", false)])
+            .expect("locked import");
+        let counts =
+            apply_steam_achievements(&conn, id, &[steam_input("ACH_WIN", "Победитель", true)])
+                .expect("unlocked import");
+        assert_eq!((counts.added, counts.updated), (0, 1));
+
+        let (unlocked, at): (i64, Option<String>) = conn
+            .query_row(
+                "SELECT unlocked, unlocked_at FROM achievements WHERE game_id = ?1 AND key = 'ACH_WIN'",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("row");
+        assert_eq!(unlocked, 1);
+        assert_eq!(at.as_deref(), Some("2026-01-05T10:00:00+00:00"));
+    }
+
+    #[test]
+    fn local_rules_never_touch_steam_rows() {
+        let conn = memory_db();
+        let id = insert_game(&conn, "Steam Game");
+        // Steam says the 10h achievement is locked and carries its own progress.
+        conn.execute(
+            "INSERT INTO achievements (game_id, title, rarity, unlocked, progress_current,
+                                       progress_target, scope, key)
+             VALUES (?1, 'Steam rarity', 'Rare', 0, 0, 1, 'steam', 'playtime_10h')",
+            [id],
+        )
+        .expect("steam row");
+        conn.execute(
+            "UPDATE games SET launch_count = 3, total_playtime_seconds = 40 * 3600 WHERE id = ?1",
+            [id],
+        )
+        .expect("stats");
+
+        refresh_and_unlock(&conn).expect("refresh");
+
+        let (unlocked, progress): (i64, i64) = conn
+            .query_row(
+                "SELECT unlocked, progress_current FROM achievements WHERE game_id = ?1 AND scope = 'steam'",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("steam row");
+        // Launched once and 40h played, yet Steam's own state wins.
+        assert_eq!(unlocked, 0, "local launch must not unlock a Steam achievement");
+        assert_eq!(progress, 0, "local progress must not overwrite Steam progress");
+
+        // The local twin of the same key is still evaluated normally.
+        ensure_game_achievements(&conn, id, "Steam Game").expect("ensure");
+        refresh_and_unlock(&conn).expect("refresh local");
+        let local: i64 = conn
+            .query_row(
+                "SELECT unlocked FROM achievements WHERE game_id = ?1 AND scope = 'game' AND key = 'playtime_10h'",
+                [id],
+                |r| r.get(0),
+            )
+            .expect("local row");
+        assert_eq!(local, 1, "local playtime ladder keeps working");
+    }
+
+    #[test]
+    fn missing_steam_metadata_keeps_existing_row_intact() {
+        let conn = memory_db();
+        let id = insert_game(&conn, "CS2");
+        apply_steam_achievements(&conn, id, &[steam_input("ACH_WIN", "Победитель", true)])
+            .expect("full import");
+
+        // A later sync where the schema was unavailable: only the state matters.
+        let sparse = SteamAchievementInput {
+            apiname: "ACH_WIN".into(),
+            title: String::new(),
+            description: String::new(),
+            icon_url: None,
+            rarity: None,
+            unlocked: true,
+            unlocked_at: None,
+        };
+        let counts = apply_steam_achievements(&conn, id, &[sparse]).expect("sparse import");
+        assert_eq!((counts.added, counts.updated), (0, 0), "sparse sync must not degrade the row");
+
+        let (title, icon, rarity): (String, Option<String>, String) = conn
+            .query_row(
+                "SELECT title, icon_path, rarity FROM achievements WHERE game_id = ?1 AND key = 'ACH_WIN'",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("row");
+        assert_eq!(title, "Победитель");
+        assert!(icon.is_some(), "icon survives a schema-less sync");
+        assert_eq!(rarity, "Rare");
     }
 }

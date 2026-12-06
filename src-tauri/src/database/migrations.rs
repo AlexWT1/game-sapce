@@ -16,6 +16,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../../../migrations/005_launcher_args.sql"),
     ),
     ("006_epic", include_str!("../../../migrations/006_epic.sql")),
+    (
+        "007_achievements_scope_key",
+        include_str!("../../../migrations/007_achievements_scope_key.sql"),
+    ),
 ];
 
 /// Applies all pending migrations inside a transaction-ish sequence.
