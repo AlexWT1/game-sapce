@@ -33,8 +33,7 @@ fn to_meta(game: igdb::IgdbGame) -> IgdbGameMeta {
 
     let release_year = game
         .first_release_date
-        .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0).map(|dt| dt.year()))
-        .map(|y| y as i32);
+        .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0).map(|dt| dt.year()));
 
     let genres = game
         .genres

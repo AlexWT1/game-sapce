@@ -143,14 +143,12 @@ pub fn create_game(
 
     let id = state.db.with(|conn| {
         conn.execute(
-            &format!(
-                "INSERT INTO games (title, description, executable_path, install_path, cover_path,
+            "INSERT INTO games (title, description, executable_path, install_path, cover_path,
                     background_path, icon_path, developer, publisher, genre, release_year, platform,
                     source, controller_support, is_installed, is_favorite, is_hidden,
                     created_at, updated_at, last_played_at, total_playtime_seconds, launch_count,
                     use_launcher, launcher_path, launcher_args)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,NULL,0,0,?20,?21,?22)"
-            ),
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,NULL,0,0,?20,?21,?22)",
             rusqlite::params![
                 title,
                 input.description.clone().unwrap_or_default(),

@@ -207,7 +207,7 @@ pub fn stop_game(app: AppHandle, state: State<'_, AppState>, game_id: i64) -> Ap
             if let Ok(game) = crate::commands::games::get_game_internal(&state, game_id) {
                 let mut killed = false;
                 if let Some(path) = game.install_path.as_deref().filter(|p| !p.trim().is_empty()) {
-                    if monitor::kill_by_path(&path) {
+                    if monitor::kill_by_path(path) {
                         log::info!("Killed processes of game {game_id} under {path}");
                         killed = true;
                     }
