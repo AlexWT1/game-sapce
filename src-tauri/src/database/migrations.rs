@@ -20,6 +20,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "007_achievements_scope_key",
         include_str!("../../../migrations/007_achievements_scope_key.sql"),
     ),
+    (
+        "008_fix_steam_icon_urls",
+        include_str!("../../../migrations/008_fix_steam_icon_urls.sql"),
+    ),
 ];
 
 /// Applies all pending migrations inside a transaction-ish sequence.

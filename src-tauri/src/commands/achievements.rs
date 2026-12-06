@@ -25,7 +25,7 @@ pub fn get_achievements(
         };
         let sql = match game_id {
             Some(_) => format!(
-                "{SELECT} WHERE a.game_id = ?1{demo_filter} ORDER BY a.unlocked DESC, a.id"
+                "{SELECT} WHERE a.game_id = ?1{demo_filter} ORDER BY a.unlocked DESC, a.unlocked_at DESC, a.id"
             ),
             None => format!("{SELECT} WHERE 1=1{demo_filter} ORDER BY a.unlocked DESC, a.scope, a.id"),
         };
