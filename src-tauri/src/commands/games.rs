@@ -7,7 +7,7 @@ use tauri::{AppHandle, Emitter, State};
 use crate::error::{AppError, AppResult};
 use crate::game::{achievements, theme};
 use crate::models::{BulkDeleteResult, Game, GameInput, GameTheme, InstallStatusChange};
-use crate::process::monitor::ActiveMap;
+use crate::process::monitor::{parent_folder, ActiveMap};
 use crate::services::placeholder::placeholder_cover;
 use crate::services::steam::manifest;
 use crate::AppState;
@@ -128,6 +128,20 @@ pub fn create_game(
         .map(|a| a.trim().to_string())
         .filter(|a| !a.is_empty());
     let use_launcher = input.use_launcher.unwrap_or(false) && launcher.is_some();
+    // Launcher games keep the launcher in the game root — remember that folder so
+    // "any process started from the folder counts as the game" works out of the box.
+    let install_path = input
+        .install_path
+        .clone()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .or_else(|| {
+            if use_launcher {
+                launcher.as_deref().and_then(parent_folder)
+            } else {
+                None
+            }
+        });
     let installed = input.is_installed.unwrap_or_else(|| {
         if use_launcher {
             launcher
@@ -153,7 +167,7 @@ pub fn create_game(
                 title,
                 input.description.clone().unwrap_or_default(),
                 exe,
-                input.install_path,
+                install_path,
                 cover,
                 input.background_path,
                 input.icon_path,
@@ -276,6 +290,11 @@ pub fn update_game(
             .as_deref()
             .map(|p| std::path::Path::new(p).exists())
             .unwrap_or(false);
+    }
+    // Launcher games fall back to the launcher's own folder: any process started
+    // from it counts as the game being running.
+    if game.use_launcher && game.install_path.is_none() {
+        game.install_path = game.launcher_path.as_deref().and_then(parent_folder);
     }
     if let Some(v) = input.is_installed {
         game.is_installed = v;
@@ -462,9 +481,14 @@ pub fn set_game_executable(
     state.db.with(|conn| {
         if game.use_launcher {
             // For launcher-based games the picked file is the launcher executable.
+            // Remember its folder — that is what session tracking watches.
+            let folder = parent_folder(&path);
             conn.execute(
-                "UPDATE games SET launcher_path = ?1, is_installed = ?2, updated_at = ?3 WHERE id = ?4",
-                rusqlite::params![path, exists as i64, chrono::Utc::now().to_rfc3339(), id],
+                "UPDATE games SET launcher_path = ?1, is_installed = ?2,
+                        install_path = COALESCE(NULLIF(install_path, ''), ?3),
+                        updated_at = ?4
+                 WHERE id = ?5",
+                rusqlite::params![path, exists as i64, folder, chrono::Utc::now().to_rfc3339(), id],
             )?;
         } else {
             conn.execute(

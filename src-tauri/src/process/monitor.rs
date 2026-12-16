@@ -8,7 +8,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
 use crate::game::achievements;
-use crate::models::RunningGame;
+use crate::models::{Game, RunningGame};
 use crate::AppState;
 
 #[derive(Debug, Clone)]
@@ -40,40 +40,98 @@ pub fn kill_pid(pid: u32) -> bool {
     }
 }
 
-/// Sessions started without a known pid (via `steam://` or Epic) stay alive while a process
-/// runs from the install folder, or during the boot grace period.
+/// Sessions started without a known pid (via `steam://`, Epic or a launcher) stay alive while
+/// a process runs from one of the game folders, or during the boot grace period.
 const LAUNCH_GRACE_SECS: i64 = 90;
 
-fn normalize_path(path: &str) -> String {
-    path.trim().trim_end_matches(['/', '\\']).to_lowercase()
+/// Lowercases a path and unifies separators so `C:\Games\Foo`, `c:/games/foo`
+/// and mixed input compare equal. Returns `None` for empty paths and for
+/// filesystem roots — a base of `C:\` would match (or kill) every process on
+/// the drive.
+fn normalize_path(path: &str) -> Option<String> {
+    let lowered = path.trim().to_lowercase();
+    if lowered.is_empty() {
+        return None;
+    }
+    let unified: String = lowered
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' => std::path::MAIN_SEPARATOR,
+            c => c,
+        })
+        .collect();
+    let trimmed = unified.trim_end_matches(std::path::MAIN_SEPARATOR);
+    if trimmed.is_empty() || (trimmed.len() == 2 && trimmed.ends_with(':')) {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
+/// Folder that contains `path` (treated as a file), as stored in the database.
+/// `None` for drive roots, so `C:\Launcher.exe` never becomes "watch the whole drive".
+pub fn parent_folder(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parent = std::path::Path::new(trimmed).parent()?;
+    let raw = parent.to_string_lossy();
+    let cleaned = raw.trim().trim_end_matches(['/', '\\']);
+    if cleaned.is_empty() || (cleaned.len() == 2 && cleaned.ends_with(':')) {
+        return None;
+    }
+    Some(cleaned.to_string())
+}
+
+/// True when `exe` is the folder itself or lives inside it.
+/// Requires a separator boundary so `D:\Games\Silver` does not match
+/// `D:\Games\Silver Plaace\game.exe`.
 fn exe_under(exe: &std::path::Path, base: &str) -> bool {
-    exe.to_string_lossy().to_lowercase().starts_with(base)
+    let Some(exe) = normalize_path(&exe.to_string_lossy()) else {
+        return false;
+    };
+    if exe == base {
+        return true;
+    }
+    exe.strip_prefix(base)
+        .map(|rest| rest.starts_with(std::path::MAIN_SEPARATOR))
+        .unwrap_or(false)
 }
 
-/// True when some running process was started from `install_path`.
-pub fn path_running(install_path: &str) -> bool {
-    let base = normalize_path(install_path);
-    if base.is_empty() {
+/// Executable of a process. Falls back to the command line when the image path
+/// is not readable (protected / elevated processes).
+fn process_exe(process: &sysinfo::Process) -> Option<std::path::PathBuf> {
+    if let Some(exe) = process.exe() {
+        return Some(exe.to_path_buf());
+    }
+    let first = process
+        .cmd()
+        .iter()
+        .map(|arg| arg.to_string_lossy().trim().to_string())
+        .find(|arg| !arg.is_empty())?;
+    let path = std::path::PathBuf::from(first.trim_matches('"'));
+    path.is_absolute().then_some(path)
+}
+
+/// True when some running process was started from any of `bases`.
+fn any_process_under(bases: &[String]) -> bool {
+    if bases.is_empty() {
         return false;
     }
     let mut sys = System::new();
     sys.refresh_processes(ProcessesToUpdate::All, true);
     sys.processes().values().any(|process| {
-        process
-            .exe()
-            .map(|exe| exe_under(exe, &base))
+        process_exe(process)
+            .map(|exe| bases.iter().any(|base| exe_under(&exe, base)))
             .unwrap_or(false)
     })
 }
 
 /// Kills every running process that was started from `install_path`.
 pub fn kill_by_path(install_path: &str) -> bool {
-    let base = normalize_path(install_path);
-    if base.is_empty() {
+    let Some(base) = normalize_path(install_path) else {
         return false;
-    }
+    };
     let own = Pid::from_u32(std::process::id());
     let mut sys = System::new();
     sys.refresh_processes(ProcessesToUpdate::All, true);
@@ -82,9 +140,8 @@ pub fn kill_by_path(install_path: &str) -> bool {
         if process.pid() == own {
             continue;
         }
-        if process
-            .exe()
-            .map(|exe| exe_under(exe, &base))
+        if process_exe(process)
+            .map(|exe| exe_under(&exe, &base))
             .unwrap_or(false)
             && process.kill()
         {
@@ -92,6 +149,41 @@ pub fn kill_by_path(install_path: &str) -> bool {
         }
     }
     killed
+}
+
+/// Every folder that belongs to the game: its install folder, the folder holding
+/// the launcher and the folder holding the game executable.
+///
+/// Launcher games are matched by folder on purpose — the launcher usually exits
+/// as soon as the real game process is up, and both sit side by side in the
+/// game folder. Any process started from one of these folders counts as
+/// "the game is running".
+pub fn game_folders(game: &Game) -> Vec<String> {
+    folders_from(
+        game.install_path.as_deref(),
+        game.launcher_path.as_deref(),
+        game.executable_path.as_deref(),
+    )
+}
+
+fn folders_from(
+    install_path: Option<&str>,
+    launcher_path: Option<&str>,
+    executable_path: Option<&str>,
+) -> Vec<String> {
+    let mut folders: Vec<String> = Vec::new();
+    let mut push = |raw: Option<String>| {
+        if let Some(folder) = raw.as_deref().and_then(normalize_path) {
+            if !folders.contains(&folder) {
+                folders.push(folder);
+            }
+        }
+    };
+
+    push(install_path.map(str::to_string));
+    push(launcher_path.and_then(parent_folder));
+    push(executable_path.and_then(parent_folder));
+    folders
 }
 
 fn grace_active(started_at: &str) -> bool {
@@ -104,25 +196,22 @@ fn grace_active(started_at: &str) -> bool {
 
 /// Whether an active session should still be considered running.
 pub fn session_alive(state: &AppState, game_id: i64, session: &ActiveSession) -> bool {
-    if session.pid != 0 {
-        return pid_alive(session.pid);
+    if session.pid != 0 && pid_alive(session.pid) {
+        return true;
     }
     let Ok(game) = crate::commands::games::get_game_internal(state, game_id) else {
         return false;
     };
-    // Any process started from the game folder keeps the session alive —
-    // this covers launcher-based launches where the launcher may exit early.
-    if let Some(path) = game.install_path.filter(|p| !p.trim().is_empty()) {
-        if path_running(&path) {
-            return true;
-        }
+    // Any process started from a game folder keeps the session alive. This is what
+    // covers launcher-based launches: the launcher (and then the game) runs from
+    // its own folder and may exit or restart at any moment, so the folder — not a
+    // single pid — is the reliable signal.
+    if any_process_under(&game_folders(&game)) {
+        return true;
     }
-    if let Some(exe) = game.executable_path.filter(|p| !p.trim().is_empty()) {
-        if let Some(dir) = std::path::Path::new(exe.as_str()).parent() {
-            if !dir.as_os_str().is_empty() && path_running(&dir.to_string_lossy()) {
-                return true;
-            }
-        }
+    // The process we spawned is gone and nothing runs from the game folders.
+    if session.pid != 0 {
+        return false;
     }
     // Steam may still be downloading or booting the game.
     grace_active(&session.started_at)
@@ -366,4 +455,94 @@ pub fn running_games(app: &AppHandle) -> Vec<RunningGame> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn normalize_path_unifies_case_and_separators() {
+        let expected = format!(
+            "d:{}games{}foo",
+            std::path::MAIN_SEPARATOR,
+            std::path::MAIN_SEPARATOR
+        );
+        assert_eq!(normalize_path("D:/Games/Foo/").as_deref(), Some(expected.as_str()));
+        assert_eq!(
+            normalize_path("  D:\\Games\\Foo  ").as_deref(),
+            Some(expected.as_str())
+        );
+    }
+
+    #[test]
+    fn normalize_path_rejects_roots_and_empty_input() {
+        assert_eq!(normalize_path("C:\\"), None);
+        assert_eq!(normalize_path("/"), None);
+        assert_eq!(normalize_path("   "), None);
+    }
+
+    #[test]
+    fn parent_folder_returns_the_game_root() {
+        let launcher = Path::new("D:")
+            .join("Games")
+            .join("Silver Plaace")
+            .join("launcher.exe");
+        let root = Path::new("D:").join("Games").join("Silver Plaace");
+        assert_eq!(
+            parent_folder(&launcher.to_string_lossy()).as_deref(),
+            Some(root.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn parent_folder_never_returns_a_drive_root() {
+        let launcher = Path::new("D:").join("launcher.exe");
+        assert_eq!(parent_folder(&launcher.to_string_lossy()), None);
+        assert_eq!(parent_folder("   "), None);
+        assert_eq!(parent_folder(""), None);
+    }
+
+    #[test]
+    fn exe_under_requires_a_folder_boundary() {
+        let base = normalize_path("D:\\Games\\Silver").unwrap();
+        assert!(exe_under(&Path::new("D:\\Games\\Silver").join("game.exe"), &base));
+        assert!(exe_under(Path::new("D:/Games/Silver"), &base));
+        // A sibling game whose name starts with the same word must not match.
+        assert!(!exe_under(
+            &Path::new("D:\\Games\\Silver Plaace").join("game.exe"),
+            &base
+        ));
+        assert!(!exe_under(
+            &Path::new("D:\\Games\\Other").join("game.exe"),
+            &base
+        ));
+    }
+
+    #[test]
+    fn game_folders_cover_the_launcher_folder() {
+        let launcher = Path::new("D:")
+            .join("Games")
+            .join("Silver Plaace")
+            .join("launcher.exe")
+            .to_string_lossy()
+            .into_owned();
+        let root = Path::new("D:").join("Games").join("Silver Plaace");
+        let expected = normalize_path(&root.to_string_lossy()).unwrap();
+
+        // No install path stored yet — the launcher's own folder is enough.
+        assert_eq!(folders_from(None, Some(&launcher), None), vec![expected.clone()]);
+        // A stored install path and the launcher folder deduplicate into one.
+        assert_eq!(
+            folders_from(Some(&root.to_string_lossy()), Some(&launcher), None),
+            vec![expected]
+        );
+    }
+
+    #[test]
+    fn game_folders_ignore_paths_outside_any_folder() {
+        assert!(folders_from(None, None, None).is_empty());
+        assert!(folders_from(Some("D:\\"), None, None).is_empty());
+    }
 }

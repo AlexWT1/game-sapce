@@ -201,32 +201,23 @@ pub fn stop_game(app: AppHandle, state: State<'_, AppState>, game_id: i64) -> Ap
     };
 
     if let Some(session) = session {
-        if session.pid == 0 {
-            // Started via steam:// or a game launcher — pid is unknown, stop
-            // processes from the game folder.
-            if let Ok(game) = crate::commands::games::get_game_internal(&state, game_id) {
-                let mut killed = false;
-                if let Some(path) = game.install_path.as_deref().filter(|p| !p.trim().is_empty()) {
-                    if monitor::kill_by_path(path) {
-                        log::info!("Killed processes of game {game_id} under {path}");
-                        killed = true;
-                    }
-                }
-                if !killed {
-                    if let Some(exe) = game.executable_path.as_deref().filter(|p| !p.trim().is_empty()) {
-                        if let Some(dir) = std::path::Path::new(exe).parent() {
-                            if !dir.as_os_str().is_empty() {
-                                let dir_str = dir.to_string_lossy().to_string();
-                                if monitor::kill_by_path(&dir_str) {
-                                    log::info!("Killed processes of game {game_id} under {dir_str}");
-                                }
-                            }
-                        }
-                    }
+        let mut killed = false;
+        if session.pid != 0 && monitor::kill_pid(session.pid) {
+            log::info!("Killed pid {} for game {game_id}", session.pid);
+            killed = true;
+        }
+        // The spawned pid may be a launcher that already exited while the game keeps
+        // running — so stop everything that runs from the game's own folders too.
+        if let Ok(game) = crate::commands::games::get_game_internal(&state, game_id) {
+            for folder in monitor::game_folders(&game) {
+                if monitor::kill_by_path(&folder) {
+                    log::info!("Killed processes of game {game_id} under {folder}");
+                    killed = true;
                 }
             }
-        } else if monitor::kill_pid(session.pid) {
-            log::info!("Killed pid {} for game {game_id}", session.pid);
+        }
+        if !killed {
+            log::info!("No running process found for game {game_id}");
         }
         // Finalize immediately; monitor would do it otherwise.
         monitor::finish_session(&app, game_id)?;
