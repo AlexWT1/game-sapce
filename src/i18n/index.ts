@@ -86,6 +86,10 @@ const RU = {
   "game.launcherPathPlaceholder": "D:\\Games\\Launcher.exe",
   "game.launcherArgsPlaceholder": "Аргументы (необязательно)",
   "game.launcherArgsHint": "Некоторые лаунчеры умеют запускать игру сразу через аргументы командной строки. Оставьте пустым, если не знаете нужных — тогда просто нажмёте «Играть» в самом лаунчере.",
+  "game.installPath": "Папка игры",
+  "game.installPathPlaceholder": "D:\\Games\\Silver Plaace",
+  "game.installPathHint":
+    "Необязательно. По умолчанию берётся папка, в которой лежит лаунчер: пока из неё идёт хоть один процесс, идёт отсчёт времени.",
   "game.sessions": "История сессий",
   "game.noSessions": "Сессий пока нет",
   "game.stat.total": "Общее время",
@@ -376,6 +380,7 @@ const RU = {
   "game.notFound": "Игра не найдена",
   "stats.andMore": "и ещё {n} игр…",
   "dialog.selectExe": "Выберите исполняемый файл",
+  "dialog.selectFolder": "Выберите папку игры",
   "dialog.cancelled": "Операция отменена",
 };
 
@@ -469,6 +474,10 @@ const EN: Dict = {
   "game.launcherPathPlaceholder": "D:\\Games\\Launcher.exe",
   "game.launcherArgsPlaceholder": "Arguments (optional)",
   "game.launcherArgsHint": "Some launchers can start the game directly via command-line arguments. Leave empty if unsure — you can click Play in the launcher itself.",
+  "game.installPath": "Game folder",
+  "game.installPathPlaceholder": "D:\\Games\\Silver Plaace",
+  "game.installPathHint":
+    "Optional. Defaults to the folder holding the launcher: time is tracked while any process runs from it.",
   "game.sessions": "Session history",
   "game.noSessions": "No sessions yet",
   "game.stat.total": "Total time",
@@ -759,6 +768,7 @@ const EN: Dict = {
   "game.notFound": "Game not found",
   "stats.andMore": "and {n} more…",
   "dialog.selectExe": "Select executable file",
+  "dialog.selectFolder": "Select game folder",
   "dialog.cancelled": "Operation cancelled",
 };
 

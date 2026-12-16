@@ -92,7 +92,7 @@ export function buildGameMenu(game: Game, t: ReturnType<typeof useT>): ContextMe
       key: "open-folder",
       label: t("game.openFolder"),
       onSelect: () => {
-        const path = game.installPath ?? game.executablePath;
+        const path = game.installPath ?? game.executablePath ?? game.launcherPath;
         if (path) {
           void import("@/services/api").then(({ api }) => api.openPath(path));
         }

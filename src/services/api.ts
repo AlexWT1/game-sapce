@@ -126,6 +126,14 @@ export const api = {
     const path = await openDialog({ multiple: false, title: t("dialog.selectExe") });
     return typeof path === "string" ? path : null;
   },
+  selectGameFolder: async () => {
+    const path = await openDialog({
+      directory: true,
+      multiple: false,
+      title: t("dialog.selectFolder"),
+    });
+    return typeof path === "string" ? path : null;
+  },
   selectAnyFile: async () => {
     const path = await openDialog({ multiple: false });
     return typeof path === "string" ? path : null;

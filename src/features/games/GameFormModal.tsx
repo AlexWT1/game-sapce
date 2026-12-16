@@ -62,6 +62,7 @@ export function GameFormModal() {
     title: "",
     description: "",
     executablePath: "",
+    installPath: "",
     developer: "",
     publisher: "",
     genre: "",
@@ -82,6 +83,7 @@ export function GameFormModal() {
         title: editing.title,
         description: editing.description,
         executablePath: editing.executablePath ?? "",
+        installPath: editing.installPath ?? "",
         developer: editing.developer,
         publisher: editing.publisher,
         genre: editing.genre,
@@ -98,6 +100,7 @@ export function GameFormModal() {
         title: prefill.title ?? "",
         description: "",
         executablePath: prefill.executablePath ?? "",
+        installPath: prefill.installPath ?? "",
         developer: "",
         publisher: "",
         genre: "",
@@ -178,6 +181,15 @@ export function GameFormModal() {
     }
   };
 
+  const pickFolder = async () => {
+    try {
+      const path = await api.selectGameFolder();
+      if (path) setForm((f) => ({ ...f, installPath: path }));
+    } catch (e) {
+      pushToast({ kind: "error", title: t("toast.error"), body: String(e) });
+    }
+  };
+
   const submit = async () => {
     if (!form.title.trim()) {
       pushToast({ kind: "error", title: t("toast.error"), body: "Title required" });
@@ -189,6 +201,7 @@ export function GameFormModal() {
       title: form.title.trim(),
       description: form.description,
       executablePath: form.executablePath || null,
+      installPath: form.installPath || null,
       developer: form.developer,
       publisher: form.publisher,
       genre: form.genre,
@@ -350,6 +363,25 @@ export function GameFormModal() {
               <p className="text-[11px] text-dim leading-relaxed">{t("game.launcherArgsHint")}</p>
             </div>
           )}
+        </div>
+
+        {/* Folder whose processes count as "the game is running" */}
+        <div>
+          <span className="block text-[12px] font-medium text-muted uppercase tracking-wide mb-1.5">
+            {t("game.installPath")}
+          </span>
+          <div className="flex gap-2">
+            <input
+              value={form.installPath}
+              onChange={(e) => setForm((f) => ({ ...f, installPath: e.target.value }))}
+              placeholder={t("game.installPathPlaceholder")}
+              className="flex-1 h-10 px-3 rounded-xl bg-white/[0.05] border border-white/10 text-sm text-ink placeholder:text-dim outline-none focus:border-[var(--color-accent)]/60"
+            />
+            <Button variant="secondary" onClick={() => void pickFolder()}>
+              …
+            </Button>
+          </div>
+          <p className="text-[11px] text-dim leading-relaxed mt-1.5">{t("game.installPathHint")}</p>
         </div>
 
         <div className="grid grid-cols-2 gap-3">

@@ -232,6 +232,15 @@ export function GameDetailsPage() {
               )}
             </div>
           )}
+
+          {game.installPath && (game.useLauncher || !game.executablePath) && (
+            <div className="mt-4">
+              <p className="text-[11px] uppercase tracking-wide text-dim mb-1.5">
+                {t("game.installPath")}
+              </p>
+              <code className="block text-[12.5px] text-muted break-all">{game.installPath}</code>
+            </div>
+          )}
         </section>
 
         {/* Stats cards */}
